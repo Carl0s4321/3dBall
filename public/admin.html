@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Sticker clean-up</title>
+<style>
+  body { margin: 0; padding: 16px; background: #11131c; color: #fff; font: 15px system-ui, sans-serif; }
+  input, button { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid #555a70; background: #23273a; color: #fff; }
+  button { cursor: pointer; }
+  #list { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
+  figure { margin: 0; padding: 12px; width: 180px; border-radius: 12px; background: #1b1e2c; text-align: center; }
+  img { width: 160px; height: 160px; object-fit: contain; background: #777; border-radius: 8px; }
+  figure button { margin-top: 8px; }
+  form { display: flex; flex-wrap: wrap; gap: 8px; }
+</style>
+</head>
+<body>
+<h1>Sticker clean-up</h1>
+<form id="login">
+  <input id="token" type="password" placeholder="Admin token" autocomplete="current-password" required>
+  <button>Load</button>
+  <button type="button" id="clear">Clear the whole globe</button>
+</form>
+<p id="status" role="status"></p>
+<div id="list"></div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const images = new Map(); // id -> blob URL
+
+  async function api(path, method = "GET") {
+    const response = await fetch("/api/admin/" + path, {
+      method,
+      headers: { Authorization: "Bearer " + $("token").value },
+    });
+    if (!response.ok) throw new Error((await response.json()).error);
+    return response;
+  }
+
+  async function load() {
+    try {
+      const stickers = await (await api("stickers")).json();
+      for (const { id } of stickers) {
+        if (!images.has(id)) {
+          images.set(id, URL.createObjectURL(await (await api(`stickers/${id}/image`)).blob()));
+        }
+      }
+      $("list").replaceChildren(...stickers.map(card));
+      $("status").textContent = `Showing ${stickers.length} uploaded stickers, newest first`;
+    } catch (error) {
+      $("status").textContent = error.message;
+    }
+  }
+
+  function card({ id }) {
+    const figure = document.createElement("figure");
+    const img = document.createElement("img");
+    img.src = images.get(id);
+    img.alt = "Uploaded sticker";
+    const remove = document.createElement("button");
+    remove.textContent = "Remove";
+    remove.onclick = async () => {
+      remove.disabled = true;
+      try { await api(`stickers/${id}/remove`, "POST"); } catch (error) { alert(error.message); }
+      load();
+    };
+    figure.append(img, remove);
+    return figure;
+  }
+
+  $("login").onsubmit = (event) => { event.preventDefault(); load(); };
+  $("clear").onclick = async () => {
+    if (!confirm("Erase every sticker on the globe? This can't be undone.")) return;
+    try { await api("clear", "POST"); $("status").textContent = "Globe cleared"; }
+    catch (error) { $("status").textContent = error.message; }
+  };
+</script>
+</body>
+</html>

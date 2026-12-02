@@ -1,0 +1,13 @@
+{
+  "name": "sticker-globe",
+  "main": "server.js",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/ws", "/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "GLOBE", "class_name": "Globe" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Globe"] }]
+}
