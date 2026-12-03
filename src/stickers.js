@@ -1,18 +1,11 @@
 import * as THREE from "three";
 
-const BUILTIN_IMAGES = {
-  star: "/stickers/sticker1.webp",
-  heart: "/stickers/sticker2.webp",
-  bolt: "/stickers/sticker3.webp",
-  smile: "/stickers/sticker4.webp",
-  flower: "/stickers/sticker5.webp",
-  ring: "/stickers/sticker6.webp",
-};
+/* Built-in stickers are image files in public/stickers/ */
 
-export const BUILTINS = Object.keys(BUILTIN_IMAGES); // match server.js
+export const BUILTINS = ["sticker1", "sticker2", "sticker3", "sticker4", "sticker5", "sticker6"]; // match server.js
 
 export function stickerUrl(id) {
-  return BUILTIN_IMAGES[id] ?? `/api/stickers/${id}`;
+  return BUILTINS.includes(id) ? `/stickers/${id}.webp` : `/api/stickers/${id}`;
 }
 
 /* Textures load on demand. Only the most recently used stay in GPU memory. */
@@ -55,7 +48,9 @@ export function createTextureCache(onLoad, limit = 128) {
       }
       entry = { texture: undefined };
       cache.set(id, entry);
-      load(id, entry);
+      // anything that isn't a built-in or an upload id (old data) is skipped
+      if (BUILTINS.includes(id) || /^[a-f0-9]{64}$/.test(id)) load(id, entry);
+      else entry.texture = null;
 
       if (cache.size > limit) {
         const [oldest, old] = cache.entries().next().value;
@@ -97,19 +92,20 @@ export async function prepareUpload(file) {
   }
 }
 
-export async function uploadSticker(file) {
+// details (all optional): { title, note, links: [url], lat, lng }
+export async function uploadSticker(file, details = {}) {
   let png;
   try {
     png = await prepareUpload(file);
   } catch {
     throw new Error("Couldn't read that image");
   }
-  const response = await fetch("/api/stickers", {
-    method: "POST",
-    headers: { "Content-Type": "image/png" },
-    body: png,
-  });
+  const headers = { "Content-Type": "image/png" };
+  if (Object.values(details).some((v) => v !== undefined)) {
+    headers["X-Sticker-Details"] = encodeURIComponent(JSON.stringify(details));
+  }
+  const response = await fetch("/api/stickers", { method: "POST", headers, body: png });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(result.error || "Upload failed");
-  return result.id;
+  return result; // { id, item }
 }

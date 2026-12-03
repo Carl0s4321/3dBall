@@ -2,35 +2,30 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invalidate } from "@react-three/fiber";
 import { loadSnapshot } from "./snapshot";
 
-const visitorStorageKey = "sticker-globe:visitor";
-let visitorId;
-try {
-  visitorId = localStorage.getItem(visitorStorageKey);
-  if (!visitorId) {
-    visitorId = crypto.randomUUID();
-    localStorage.setItem(visitorStorageKey, visitorId);
-  }
-} catch {
-  visitorId = crypto.randomUUID();
-}
+const MAX_ADDED = 200;
+const newId = () =>
+  crypto.randomUUID?.() ??
+  Array.from({ length: 4 }, () => Math.random().toString(16).slice(2, 10)).join("");
 
 // Live connection to the shared globe.
 // `queue` holds stickers waiting to be painted. A new queue object means
 // "start from a blank sphere", so key the sphere by queue.id.
 export function useGlobe(resolution) {
   const [queue, setQueue] = useState({ id: 0, items: [] });
-  const [uploads, setUploads] = useState(null); // null until connected once
+  const [added, setAdded] = useState([]); // uploads that arrived while this page was open
+  const [removedIds, setRemovedIds] = useState([]); // stickers a moderator took down
   const [online, setOnline] = useState(false);
   const [onlineCount, setOnlineCount] = useState(null);
-  const [removed, setRemoved] = useState(null); // last sticker taken down
   const [reloadCount, setReloadCount] = useState(0);
   const socket = useRef(null);
   const queueId = useRef(0);
   const skipSnapshot = useRef(false); // set if a download fails
+  const clientId = useRef(null); // identifies this tab to the server
+  clientId.current ??= newId();
 
-  // Newest first, matching the 40 the server sends
-  const addUpload = useCallback((id) => {
-    setUploads((list) => [id, ...(list ?? []).filter((other) => other !== id)].slice(0, 40));
+  // Newest first
+  const addUpload = useCallback((item) => {
+    setAdded((list) => [item, ...list.filter((other) => other.id !== item.id)].slice(0, MAX_ADDED));
   }, []);
 
   const reload = useCallback(() => setReloadCount((n) => n + 1), []);
@@ -41,6 +36,7 @@ export function useGlobe(resolution) {
     let lastSeq = 0;
     let retry;
     let retryLoad;
+    let heartbeat;
     let stopped = false;
 
     const startFresh = () => {
@@ -70,9 +66,15 @@ export function useGlobe(resolution) {
       const protocol = location.protocol === "https:" ? "wss" : "ws";
       const wanted = skipSnapshot.current ? 0 : resolution; // 0 = no snapshot
       const ws = new WebSocket(
-        `${protocol}://${location.host}/ws?after=${lastSeq}&epoch=${epoch ?? 0}&resolution=${wanted}&visitor=${encodeURIComponent(visitorId)}`
+        `${protocol}://${location.host}/ws?after=${lastSeq}&epoch=${epoch ?? 0}&resolution=${wanted}&id=${clientId.current}`
       );
       socket.current = ws;
+
+      ws.onopen = () => {
+        clearInterval(heartbeat);
+        // tells the server this tab is still here
+        heartbeat = setInterval(() => ws.readyState === 1 && ws.send("ping"), 20000);
+      };
 
       ws.onmessage = ({ data }) => {
         if (stopped) return;
@@ -82,7 +84,7 @@ export function useGlobe(resolution) {
           epoch = message.epoch;
           current.epoch = epoch;
           if (message.snapshot) fetchSnapshot(current, message.snapshot.seq);
-          setUploads(message.stickers);
+          if (message.online) setOnlineCount(message.online);
           setOnline(true);
         } else if (message.type === "events") {
           for (const event of message.events) {
@@ -93,13 +95,14 @@ export function useGlobe(resolution) {
         } else if (message.type === "online") {
           setOnlineCount(message.count);
         } else if (message.type === "uploaded") {
-          addUpload(message.id);
+          addUpload(message.item);
         } else if (message.type === "removed") {
-          setUploads((list) => list?.filter((id) => id !== message.id));
-          setRemoved(message.id);
+          setRemovedIds((list) => [...list, message.id]);
+          setAdded((list) => list.filter((item) => item.id !== message.id));
         }
       };
       ws.onclose = () => {
+        clearInterval(heartbeat);
         if (stopped) return;
         setOnline(false);
         // random delay so everyone doesn't reconnect at the same instant
@@ -112,6 +115,7 @@ export function useGlobe(resolution) {
       stopped = true;
       clearTimeout(retry);
       clearTimeout(retryLoad);
+      clearInterval(heartbeat);
       socket.current.close();
     };
   }, [reloadCount, resolution, addUpload, reload]);
@@ -123,5 +127,5 @@ export function useGlobe(resolution) {
     return true;
   }, []);
 
-  return { queue, uploads, removed, online, onlineCount, send, reload, addUpload };
+  return { queue, added, removedIds, online, onlineCount, send, reload, addUpload };
 }

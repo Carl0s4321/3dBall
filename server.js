@@ -1,11 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
 
-const BUILTINS = ["star", "heart", "bolt", "smile", "flower", "ring"]; // match src/stickers.js
+const BUILTINS = ["sticker1", "sticker2", "sticker3", "sticker4", "sticker5", "sticker6"]; // match src/stickers.js
 const MIN_GAP_MS = 150; // per connection
 const MAX_BYTES = 300_000; // enough for any 256x256 PNG
 const MAX_SIDE = 256;
 const UPLOADS_PER_HOUR = 20; // per IP address
-const PALETTE = 40; // newest uploads shown to visitors
+const STALE_MS = 60_000; // a tab silent this long (no heartbeat) stops counting as online
+const LIST_LIMIT = 48; // most stickers one list request can return
+const MAX_TITLE = 60;
+const MAX_NOTE = 280;
+const MAX_LINKS = 3;
+const MAX_LINK = 200;
 const MAX_FACE_BYTES = 7_900_000; // one compressed snapshot face (row limit is 8 MB)
 
 const json = (body, status = 200) =>
@@ -13,6 +18,66 @@ const json = (body, status = 200) =>
     status,
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
   });
+
+// Optional text typed by the uploader: trimmed, control characters removed
+function cleanText(value, max, multiline = false) {
+  if (value == null || value === "") return null;
+  if (typeof value !== "string") throw new Error("not text");
+  const controls = multiline ? /[\u0000-\u0009\u000B-\u001F\u007F]/g : /[\u0000-\u001F\u007F]/g;
+  const text = value.replace(/\r\n?/g, "\n").replace(controls, " ").replace(multiline ? /[ \t]{2,}/g : / {2,}/g, " ").trim();
+  if (!text) return null;
+  if ([...text].length > max) throw new Error("too long");
+  return text;
+}
+
+// Optional details sent with an upload (title, note, links, pin). Throws if anything is off.
+function parseDetails(header) {
+  if (!header) return { title: null, note: null, links: null, lat: null, lng: null };
+  if (header.length > 8000) throw new Error("too big");
+  const raw = JSON.parse(decodeURIComponent(header));
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
+
+  const list = raw.links ?? [];
+  if (!Array.isArray(list) || list.length > MAX_LINKS) throw new Error("links");
+  const links = list.map((link) => {
+    if (typeof link !== "string" || link.length > MAX_LINK) throw new Error("link");
+    const parsed = new URL(link);
+    // web links only (never javascript: and similar), and no user:password@
+    if (!/^https?:$/.test(parsed.protocol) || parsed.username || parsed.password) throw new Error("link");
+    if (parsed.href.length > 2 * MAX_LINK) throw new Error("link");
+    return parsed.href;
+  });
+
+  let lat = null;
+  let lng = null;
+  if (raw.lat != null || raw.lng != null) {
+    if (typeof raw.lat !== "number" || typeof raw.lng !== "number") throw new Error("pin");
+    if (!(Math.abs(raw.lat) <= 90 && Math.abs(raw.lng) <= 180)) throw new Error("pin");
+    lat = Math.round(raw.lat * 1e5) / 1e5;
+    lng = Math.round(raw.lng * 1e5) / 1e5;
+  }
+
+  return {
+    title: cleanText(raw.title, MAX_TITLE),
+    note: cleanText(raw.note, MAX_NOTE, true),
+    links: links.length ? JSON.stringify(links) : null,
+    lat,
+    lng,
+  };
+}
+
+// A database row as the browser sees it. `n` is the position used for paging.
+function toItem(row) {
+  const item = { n: row.n, id: row.id, created: row.created };
+  if (row.title) item.title = row.title;
+  if (row.note) item.note = row.note;
+  if (row.links) item.links = JSON.parse(row.links);
+  if (row.lat != null && row.lng != null) {
+    item.lat = row.lat;
+    item.lng = row.lng;
+  }
+  return item;
+}
 
 const hex = (buffer) =>
   [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -87,6 +152,7 @@ export class Globe extends DurableObject {
     this.sql = ctx.storage.sql;
     this.departed = new WeakSet(); // sockets that have disconnected
     this.announcing = null;
+    this.lastCount = -1;
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, sticker TEXT NOT NULL, data TEXT NOT NULL)"
     );
@@ -95,6 +161,14 @@ export class Globe extends DurableObject {
          id TEXT PRIMARY KEY, status TEXT NOT NULL, data BLOB,
          ip TEXT NOT NULL, created INTEGER NOT NULL)`
     );
+    // Details were added later, so older databases get the new columns here
+    for (const column of ["title TEXT", "note TEXT", "links TEXT", "lat REAL", "lng REAL"]) {
+      try {
+        this.sql.exec(`ALTER TABLE uploads ADD COLUMN ${column}`);
+      } catch {
+        // already there
+      }
+    }
     this.sql.exec("CREATE INDEX IF NOT EXISTS uploads_by_ip ON uploads (ip, created)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS uploads_by_age ON uploads (created)");
     this.sql.exec(
@@ -119,11 +193,31 @@ export class Globe extends DurableObject {
     return this.rows("SELECT status, data FROM uploads WHERE id = ?", id)[0];
   }
 
-  // The newest snapshot that has all six faces
+  itemById(id) {
+    return toItem(
+      this.rows(
+        "SELECT rowid AS n, id, created, title, note, links, lat, lng FROM uploads WHERE id = ?", id
+      )[0]
+    );
+  }
+
+  // One page of uploaded stickers, newest first. `before` is the last `n` already seen.
+  listUploads(url) {
+    const before = Number(url.searchParams.get("before")) || Number.MAX_SAFE_INTEGER;
+    const limit = Math.min(LIST_LIMIT, Math.max(1, Number(url.searchParams.get("limit")) || 24));
+    const rows = this.rows(
+      `SELECT rowid AS n, id, created, title, note, links, lat, lng FROM uploads
+       WHERE status = 'live' AND rowid < ? ORDER BY rowid DESC LIMIT ?`,
+      before, limit
+    );
+    return json({ items: rows.map(toItem), next: rows.length === limit ? rows.at(-1).n : null });
+  }
+
+  // The newest snapshot that has all twelve faces
   latestSnapshot(resolution) {
     return this.rows(
       `SELECT seq FROM snapshots WHERE resolution = ?
-       GROUP BY seq HAVING COUNT(*) = 6 ORDER BY seq DESC LIMIT 1`,
+       GROUP BY seq HAVING COUNT(*) = 12 ORDER BY seq DESC LIMIT 1`,
       resolution
     )[0];
   }
@@ -139,23 +233,40 @@ export class Globe extends DurableObject {
     }
   }
 
-  // Tell everyone how many tabs are connected. Joins and leaves that happen
-  // close together are combined into one message.
+  // People, not connections: one tab can briefly own several sockets (a page
+  // reload, React dev mode, a reconnect), and a closed browser can leave a dead
+  // one behind. Each tab has an id, and a tab that stopped pinging is dropped.
+  onlineCount() {
+    const now = Date.now();
+    const people = new Set();
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws.readyState !== 1 || this.departed.has(ws)) continue;
+      const info = ws.deserializeAttachment() ?? {};
+      if (now - (info.seen ?? now) > STALE_MS) continue;
+      people.add(info.id ?? ws);
+    }
+    return people.size;
+  }
+
+  // Joins and leaves that happen close together are combined into one message,
+  // and nothing is sent if the number didn't change.
   announceOnline() {
     this.announcing ??= setTimeout(() => {
       this.announcing = null;
-      const people = new Set();
-      for (const ws of this.ctx.getWebSockets()) {
-        if (ws.readyState !== 1 || this.departed.has(ws)) continue;
-        const visitor = ws.deserializeAttachment()?.visitor;
-        people.add(visitor || ws);
-      }
-      this.broadcast({ type: "online", count: people.size });
+      const count = this.onlineCount();
+      if (count === this.lastCount) return;
+      this.lastCount = count;
+      this.broadcast({ type: "online", count });
     }, 500);
   }
 
   webSocketClose(ws) {
     this.departed.add(ws);
+    try {
+      ws.close(1000, "bye"); // finish the goodbye so the socket really goes away
+    } catch {
+      // already closed
+    }
     this.announceOnline();
   }
 
@@ -169,6 +280,8 @@ export class Globe extends DurableObject {
 
     if (path === "/ws") return this.connect(request, url);
 
+    if (path === "/api/stickers" && request.method === "GET") return this.listUploads(url);
+
     if (path === "/api/stickers" && request.method === "POST") {
       return this.receiveUpload(request, url);
     }
@@ -180,7 +293,7 @@ export class Globe extends DurableObject {
       return this.png(row.data, "public, max-age=3600");
     }
 
-    const face = path.match(/^\/api\/snapshot\/(\d+)\/(\d+)\/([0-5])$/);
+    const face = path.match(/^\/api\/snapshot\/(\d+)\/(\d+)\/(\d|1[01])$/);
     if (face && request.method === "GET") {
       const [, epoch, seq, index] = face.map(Number);
       const row =
@@ -212,16 +325,12 @@ export class Globe extends DurableObject {
     if (request.headers.get("Origin") !== url.origin) return json({ error: "Forbidden" }, 403);
 
     const [client, server] = Object.values(new WebSocketPair());
-    const visitor = url.searchParams.get("visitor");
-    if (/^[A-Za-z0-9_-]{1,64}$/.test(visitor ?? "")) {
-      server.serializeAttachment({ visitor });
-    }
     this.ctx.acceptWebSocket(server); // lets the object sleep while idle
+    const given = url.searchParams.get("id") ?? "";
+    const id = /^[a-zA-Z0-9-]{8,40}$/.test(given) ? given : crypto.randomUUID();
+    server.serializeAttachment({ id, seen: Date.now(), last: 0 });
 
     const epoch = this.epoch();
-    const stickers = this.rows(
-      "SELECT id FROM uploads WHERE status = 'live' ORDER BY created DESC LIMIT ?", PALETTE
-    ).map((r) => r.id);
     // A returning visitor only needs what they missed. A new one (or anyone, after
     // history was rewritten) starts from the latest snapshot, if there is one.
     const sameHistory = Number(url.searchParams.get("epoch")) === epoch;
@@ -231,7 +340,7 @@ export class Globe extends DurableObject {
       snapshot = this.latestSnapshot(Number(url.searchParams.get("resolution"))) ?? null;
       after = snapshot?.seq ?? 0;
     }
-    server.send(JSON.stringify({ type: "hello", epoch, stickers, snapshot }));
+    server.send(JSON.stringify({ type: "hello", epoch, snapshot, online: this.onlineCount() }));
     const history = this.rows("SELECT seq, data FROM events WHERE seq > ? ORDER BY seq", after);
     for (let i = 0; i < history.length; i += 500) {
       const events = history.slice(i, i + 500).map((r) => ({ seq: r.seq, ...JSON.parse(r.data) }));
@@ -244,12 +353,15 @@ export class Globe extends DurableObject {
 
   webSocketMessage(ws, raw) {
     const now = Date.now();
-    if (now - (ws.deserializeAttachment()?.last ?? 0) < MIN_GAP_MS) return;
+    const info = ws.deserializeAttachment() ?? {};
+    ws.serializeAttachment({ ...info, seen: now });
+    if (raw === "ping") return this.announceOnline(); // heartbeat: this tab is still here
+    if (now - (info.last ?? 0) < MIN_GAP_MS) return;
 
     const event = parseEvent(raw);
     if (!event) return;
     if (!BUILTINS.includes(event.sticker) && this.upload(event.sticker)?.status !== "live") return;
-    ws.serializeAttachment({ last: now });
+    ws.serializeAttachment({ ...info, seen: now, last: now });
 
     const { seq } = this.sql
       .exec(
@@ -262,6 +374,12 @@ export class Globe extends DurableObject {
 
   async receiveUpload(request, url) {
     if (request.headers.get("Origin") !== url.origin) return json({ error: "Forbidden" }, 403);
+    let details;
+    try {
+      details = parseDetails(request.headers.get("X-Sticker-Details"));
+    } catch {
+      return json({ error: "Those details aren't valid" }, 400);
+    }
     const declared = Number(request.headers.get("Content-Length"));
     if (declared > MAX_BYTES) return json({ error: "Image is too large" }, 413);
 
@@ -274,7 +392,7 @@ export class Globe extends DurableObject {
 
     const existing = this.upload(id);
     if (existing?.status === "removed") return json({ error: "That image isn't allowed" }, 403);
-    if (existing) return json({ id });
+    if (existing) return json({ id, item: this.itemById(id) });
 
     const now = Date.now();
     const recent = this.rows(
@@ -283,11 +401,13 @@ export class Globe extends DurableObject {
     if (recent >= UPLOADS_PER_HOUR) return json({ error: "Upload limit reached. Try again later" }, 429);
 
     this.sql.exec(
-      "INSERT INTO uploads (id, status, data, ip, created) VALUES (?, 'live', ?, ?, ?)",
-      id, body, ip, now
+      `INSERT INTO uploads (id, status, data, ip, created, title, note, links, lat, lng)
+       VALUES (?, 'live', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, body, ip, now, details.title, details.note, details.links, details.lat, details.lng
     );
-    this.broadcast({ type: "uploaded", id }); // everyone gets it right away
-    return json({ id }, 201);
+    const item = this.itemById(id);
+    this.broadcast({ type: "uploaded", item }); // everyone gets it right away
+    return json({ id, item }, 201);
   }
 
   // Optional clean-up tools. Disabled unless ADMIN_TOKEN is set.
@@ -320,7 +440,7 @@ export class Globe extends DurableObject {
     if (action !== "remove" || request.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
     // Keep the id as a ban so the same image can't be uploaded again
-    this.sql.exec("UPDATE uploads SET status = 'removed', data = NULL WHERE id = ?", id);
+    this.sql.exec("UPDATE uploads SET status = 'removed', data = NULL, title = NULL, note = NULL, links = NULL, lat = NULL, lng = NULL WHERE id = ?", id);
     this.sql.exec("DELETE FROM events WHERE sticker = ?", id); // erase it from the globe
     this.broadcast({ type: "removed", id });
     this.rewrite();
@@ -338,7 +458,7 @@ export class Globe extends DurableObject {
     const newest = this.rows("SELECT MAX(seq) AS seq FROM events")[0].seq ?? 0;
     const valid =
       [seq, face, resolution].every(Number.isInteger) &&
-      seq > 0 && seq <= newest && face >= 0 && face <= 5 && resolution > 0 && body.byteLength > 0;
+      seq > 0 && seq <= newest && face >= 0 && face <= 11 && resolution > 0 && body.byteLength > 0;
     if (!valid) return json({ error: "Invalid snapshot" }, 400);
     if (epoch !== this.epoch()) return json({ error: "History changed. Reload and try again" }, 409);
 

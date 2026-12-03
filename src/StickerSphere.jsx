@@ -1,93 +1,35 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  Canvas,
-  invalidate as redraw,
-  useFrame,
-  useLoader,
-  useThree,
-} from "@react-three/fiber";
+import { Canvas, invalidate as redraw, useFrame, useLoader, useThree } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
-import {
-  BUILTINS,
-  createTextureCache,
-  stickerUrl,
-  uploadSticker,
-} from "./stickers";
+import { BUILTINS, createTextureCache, stickerUrl } from "./stickers";
 import { useGlobe } from "./useGlobe";
+import StickerTray from "./StickerTray";
+import UploadDialog from "./UploadDialog";
+import Sparkles, { SPARKLE_MS, makeSparkles } from "./Sparkles";
 import { saveSnapshot } from "./snapshot";
+import {
+  HOLO, copyFragment, glossPaint, glossRoughness, holoDeclarations, holoPaintFragment, holoShine,
+  paintFragment, paintVertex, stickerRandom,
+} from "./shaders";
 
 /* ------------------------------------------------------------------ */
 /* GPU painter: bakes stickers into the cube map that skins the sphere */
 /* ------------------------------------------------------------------ */
 
 const FACE_AXES = [
-  [1, 0, 0],
-  [-1, 0, 0],
-  [0, 1, 0],
-  [0, -1, 0],
-  [0, 0, 1],
-  [0, 0, -1],
+  [1, 0, 0], [-1, 0, 0],
+  [0, 1, 0], [0, -1, 0],
+  [0, 0, 1], [0, 0, -1],
 ].map((a) => new THREE.Vector3(...a));
 
 // Angle between the centre of a cube face and its corner
 const FACE_REACH = Math.acos(1 / Math.sqrt(3));
 
-const paintVertex = /* glsl */ `
-  varying vec2 vP;
-  void main() {
-    vP = position.xy;
-    gl_Position = vec4(position.xy, 0.0, 1.0);
-  }
-`;
+function createPainter(resolution, wrinkleTexture) {
+  const holoResolution = resolution / 2; // wrinkles are soft, half size is plenty
 
-const paintFragment = /* glsl */ `
-  uniform sampler2D sticker;
-  uniform int face;
-  uniform vec3 center;
-  uniform vec3 right;
-  uniform vec3 up;
-  uniform vec2 halfSize; // angular half size, in radians
-  varying vec2 vP;
-
-  // 3D direction of this texel (standard WebGL cube map layout)
-  vec3 faceDirection(vec2 p) {
-    if (face == 0) return vec3( 1.0, -p.y, -p.x);
-    if (face == 1) return vec3(-1.0, -p.y,  p.x);
-    if (face == 2) return vec3( p.x,  1.0,  p.y);
-    if (face == 3) return vec3( p.x, -1.0, -p.y);
-    if (face == 4) return vec3( p.x, -p.y,  1.0);
-    return vec3(-p.x, -p.y, -1.0);
-  }
-
-  void main() {
-    vec3 d = normalize(faceDirection(vP));
-
-    // Wrap the flat sticker around the sphere (azimuthal equidistant),
-    // so there is no pinching at the poles and no seam.
-    vec2 q = vec2(dot(d, right), dot(d, up));
-    float len = length(q);
-    float angle = atan(len, dot(d, center));
-    vec2 offset = len > 1e-6 ? q * (angle / len) : vec2(0.0);
-    vec2 uv = offset / (2.0 * halfSize) + 0.5;
-
-    // Sample before discarding so mipmap derivatives stay valid
-    vec4 color = texture2D(sticker, uv);
-    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) discard;
-
-    gl_FragColor = vec4(color.rgb * color.a, color.a); // premultiplied alpha
-  }
-`;
-
-const copyFragment = /* glsl */ `
-  uniform sampler2D saved;
-  varying vec2 vP;
-  void main() {
-    gl_FragColor = texture2D(saved, vP * 0.5 + 0.5);
-  }
-`;
-
-function createPainter(resolution) {
+  // The colour skin
   const target = new THREE.WebGLCubeRenderTarget(resolution, {
     depthBuffer: false,
     colorSpace: THREE.SRGBColorSpace,
@@ -95,30 +37,51 @@ function createPainter(resolution) {
   target.texture.generateMipmaps = true;
   target.texture.minFilter = THREE.LinearMipmapLinearFilter;
 
-  // Off-screen "brush": never added to the visible scene
-  const material = new THREE.ShaderMaterial({
-    vertexShader: paintVertex,
-    fragmentShader: paintFragment,
-    uniforms: {
-      sticker: { value: null },
-      face: { value: 0 },
-      center: { value: new THREE.Vector3() },
-      right: { value: new THREE.Vector3() },
-      up: { value: new THREE.Vector3() },
-      halfSize: { value: new THREE.Vector2() },
-    },
+  // A second skin that holds each sticker's own wrinkle pattern
+  const holoTarget = new THREE.WebGLCubeRenderTarget(holoResolution, { depthBuffer: false });
+  holoTarget.texture.generateMipmaps = true;
+  holoTarget.texture.minFilter = THREE.LinearMipmapLinearFilter;
+
+  // Off-screen "brushes": never added to the visible scene
+  const shared = {
+    sticker: { value: null },
+    center: { value: new THREE.Vector3() },
+    right: { value: new THREE.Vector3() },
+    up: { value: new THREE.Vector3() },
+    halfSize: { value: new THREE.Vector2() },
+  };
+  const blending = {
     transparent: true,
     depthTest: false,
     depthWrite: false,
     blending: THREE.CustomBlending,
     blendSrc: THREE.OneFactor,
     blendDst: THREE.OneMinusSrcAlphaFactor,
+  };
+  const material = new THREE.ShaderMaterial({
+    vertexShader: paintVertex,
+    fragmentShader: paintFragment,
+    uniforms: { ...shared, face: { value: 0 } },
+    ...blending,
+  });
+  const holoMaterial = new THREE.ShaderMaterial({
+    vertexShader: paintVertex,
+    fragmentShader: holoPaintFragment,
+    uniforms: {
+      ...shared,
+      face: { value: 0 },
+      wrinkleMap: { value: wrinkleTexture },
+      wrinkle: { value: new THREE.Vector4() },
+      holoRand: { value: new THREE.Vector2() },
+    },
+    ...blending,
   });
   const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
-  quad.frustumCulled = false;
+  const holoQuad = new THREE.Mesh(quad.geometry, holoMaterial);
+  quad.frustumCulled = holoQuad.frustumCulled = false;
   const camera = new THREE.Camera();
 
-  // Second brush: copies saved snapshot pixels onto a face, replacing what's there
+  // Another brush: copies saved snapshot pixels onto a face, replacing what's there
   const copyMaterial = new THREE.ShaderMaterial({
     vertexShader: paintVertex,
     fragmentShader: copyFragment,
@@ -128,23 +91,32 @@ function createPainter(resolution) {
     depthWrite: false,
   });
 
+  const targets = [
+    { target, size: resolution, colorSpace: THREE.SRGBColorSpace },
+    { target: holoTarget, size: holoResolution, colorSpace: THREE.NoColorSpace },
+  ];
+
   return {
     texture: target.texture,
+    holoTexture: holoTarget.texture,
 
     clear(gl) {
       const previousTarget = gl.getRenderTarget();
       const previousColor = gl.getClearColor(new THREE.Color());
       const previousAlpha = gl.getClearAlpha();
       gl.setClearColor(0x000000, 0);
-      for (let face = 0; face < 6; face++) {
-        gl.setRenderTarget(target, face);
-        gl.clear(true, false, false);
+      for (const { target: t } of targets) {
+        for (let face = 0; face < 6; face++) {
+          gl.setRenderTarget(t, face);
+          gl.clear(true, false, false);
+        }
       }
       gl.setRenderTarget(previousTarget);
       gl.setClearColor(previousColor, previousAlpha);
     },
 
-    stamp(gl, { texture, center, up, size }) {
+    // seed: the sticker's number, which decides how its wrinkles are placed
+    stamp(gl, { texture, center, up, size, seed }) {
       const u = material.uniforms;
       const image = texture.image;
       const aspect = image.width / image.height || 1;
@@ -158,10 +130,14 @@ function createPainter(resolution) {
         .set(Math.min(1, aspect), Math.min(1, 1 / aspect))
         .multiplyScalar(size / 2);
 
+      const random = stickerRandom(seed);
+      holoMaterial.uniforms.wrinkle.value.set(random.rotation, random.scale, ...random.offset);
+      holoMaterial.uniforms.holoRand.value.set(random.flip, random.phase);
+
       // Only redraw the cube faces the sticker can actually touch
       const reach = Math.min(Math.PI, FACE_REACH + u.halfSize.value.length());
       const faces = [0, 1, 2, 3, 4, 5].filter(
-        (i) => center.dot(FACE_AXES[i]) >= Math.cos(reach),
+        (i) => center.dot(FACE_AXES[i]) >= Math.cos(reach)
       );
 
       const previousTarget = gl.getRenderTarget();
@@ -170,44 +146,45 @@ function createPainter(resolution) {
 
       faces.forEach((face, i) => {
         // Rebuild mipmaps once, after the last face
-        target.texture.generateMipmaps = i === faces.length - 1;
-        u.face.value = face;
+        const last = i === faces.length - 1;
+        u.face.value = holoMaterial.uniforms.face.value = face;
+        target.texture.generateMipmaps = last;
         gl.setRenderTarget(target, face);
         gl.render(quad, camera);
+        holoTarget.texture.generateMipmaps = last;
+        gl.setRenderTarget(holoTarget, face);
+        gl.render(holoQuad, camera);
       });
 
       gl.setRenderTarget(previousTarget);
       gl.autoClear = previousAutoClear;
     },
 
-    // Copy the paint from the GPU into ordinary memory: six arrays of RGBA bytes
+    // Copy both skins from the GPU into ordinary memory: 12 arrays of RGBA bytes
+    // (6 colour faces, then 6 wrinkle faces)
     read(gl) {
-      return [0, 1, 2, 3, 4, 5].map((face) => {
-        const pixels = new Uint8Array(resolution * resolution * 4);
-        gl.readRenderTargetPixels(
-          target,
-          0,
-          0,
-          resolution,
-          resolution,
-          pixels,
-          face,
-        );
-        return pixels;
-      });
+      return targets.flatMap(({ target: t, size: n }) =>
+        [0, 1, 2, 3, 4, 5].map((face) => {
+          const pixels = new Uint8Array(n * n * 4);
+          gl.readRenderTargetPixels(t, 0, 0, n, n, pixels, face);
+          return pixels;
+        })
+      );
     },
 
-    // The reverse: put six saved arrays back onto the sphere
+    // The reverse: put the 12 saved arrays back
     load(gl, faces) {
       const previousTarget = gl.getRenderTarget();
       quad.material = copyMaterial;
-      faces.forEach((pixels, face) => {
-        const saved = new THREE.DataTexture(pixels, resolution, resolution);
-        saved.colorSpace = THREE.SRGBColorSpace;
+      faces.forEach((pixels, index) => {
+        const { target: t, size: n, colorSpace } = targets[index < 6 ? 0 : 1];
+        const face = index % 6;
+        const saved = new THREE.DataTexture(pixels, n, n);
+        saved.colorSpace = colorSpace;
         saved.needsUpdate = true;
         copyMaterial.uniforms.saved.value = saved;
-        target.texture.generateMipmaps = face === 5;
-        gl.setRenderTarget(target, face);
+        t.texture.generateMipmaps = face === 5;
+        gl.setRenderTarget(t, face);
         gl.render(quad, camera);
         saved.dispose();
       });
@@ -217,8 +194,10 @@ function createPainter(resolution) {
 
     dispose() {
       target.dispose();
+      holoTarget.dispose();
       copyMaterial.dispose();
       material.dispose();
+      holoMaterial.dispose();
       quad.geometry.dispose();
     },
   };
@@ -235,8 +214,7 @@ const WOBBLE = { decay: 6, freq: 18, duration: 1.2 };
 const KICK = { decay: 14, freq: 28, duration: 0.45, shift: 0.06, zoom: 0.05 };
 
 // Damped spring: starts at 0, swings, settles back to 0
-const spring = (t, { decay, freq }) =>
-  Math.exp(-decay * t) * Math.sin(freq * t);
+const spring = (t, { decay, freq }) => Math.exp(-decay * t) * Math.sin(freq * t);
 
 function resetCamera(camera) {
   camera.zoom = 1;
@@ -278,72 +256,12 @@ const wobbleNormal = /* glsl */ `
 /* ------------------------------------------------------------------ */
 
 const WRINKLE_URL = "/wrinkle.webp"; // in the public folder
-const HOLO = {
-  scale: 0.6, // higher = smaller wrinkles (above 0.6, mirrored repeats show)
-  maskLow: 0.1, // image brightness (0-1) below this gets no rainbow
-  maskHigh: 0.3, // brightness above this gets the full rainbow
-  strength: 1.0, // how strongly the rainbow covers the sticker
-  tightness: 3, // higher = smaller highlight
-};
-const glslFloat = (n) => n.toFixed(4);
-
-const holoDeclarations = /* glsl */ `
-  uniform samplerCube paintMap;
-  uniform sampler2D wrinkleMap;
-  varying vec3 vPaintDir;
-
-  // Triplanar mapping: project the image from the x, y and z directions and
-  // blend, so a flat picture covers the ball with no seam or pinched poles
-  float wrinkleMask(vec3 direction) {
-    vec3 p = normalize(direction);
-    vec3 w = pow(abs(p), vec3(6.0));
-    w /= w.x + w.y + w.z;
-    vec3 q = p * ${glslFloat(HOLO.scale)} + 0.5;
-    float brightness =
-      texture2D(wrinkleMap, q.yz).r * w.x +
-      texture2D(wrinkleMap, q.zx).r * w.y +
-      texture2D(wrinkleMap, q.xy).r * w.z;
-    return smoothstep(${glslFloat(HOLO.maskLow)}, ${glslFloat(HOLO.maskHigh)}, brightness);
-  }
-`;
-
-const holoShine = /* glsl */ `
-  #if NUM_DIR_LIGHTS > 0
-    vec3 holoView = normalize(vViewPosition);
-    float crease = wrinkleMask(vPaintDir); // 0 = smooth, 1 = wrinkle
-    for (int i = 0; i < NUM_DIR_LIGHTS; i++) {
-      vec3 L = directionalLights[i].direction;
-      vec3 H = normalize(L + holoView);
-      float NdotH = max(dot(normal, H), 0.0);
-      float facing = smoothstep(0.0, 0.25, dot(normal, L));
-      vec3 lightColor = directionalLights[i].color;
-      float power = clamp(max(lightColor.r, max(lightColor.g, lightColor.b)) * 0.5, 0.0, .15);
-
-      // stripes fixed to the skin + hue shift that follows the reflection angle
-      float phase = dot(vPaintDir, vec3(0.0, 1.0, .5)) + NdotH * 8.0 + crease * .25;
-      vec3 rainbow = 0.5 + 0.5 * cos(6.28318 * (phase + vec3(0.0, 0.333, 0.667)));
-      rainbow = pow(rainbow, vec3(2.2)); // keep colors rich after screen gamma
-
-      float shine = pow(NdotH, ${glslFloat(HOLO.tightness)}) * facing * power * paint.a * crease;
-      outgoingLight = mix(outgoingLight, rainbow, ${glslFloat(HOLO.strength)} * shine);
-    }
-  #endif
-`;
 
 /* ------------------------------------------------------------------ */
 /* The sphere                                                          */
 /* ------------------------------------------------------------------ */
 
-function PaintableSphere({
-  queue,
-  textures,
-  send,
-  captureRef,
-  sticker,
-  size,
-  color,
-  resolution,
-}) {
+function PaintableSphere({ queue, textures, send, captureRef, sticker, size, color, resolution, onPlaced }) {
   const lastClick = useRef(0);
   const gl = useThree((s) => s.gl);
   const camera = useThree((s) => s.camera);
@@ -352,16 +270,12 @@ function PaintableSphere({
 
   const size2d = useThree((s) => s.size);
   const hitUniform = useMemo(
-    () => ({
-      value: Array.from({ length: MAX_HITS }, () => new THREE.Vector4()),
-    }),
-    [],
+    () => ({ value: Array.from({ length: MAX_HITS }, () => new THREE.Vector4()) }),
+    []
   );
   const hitTimes = useRef(Array(MAX_HITS).fill(-Infinity));
   const nextHit = useRef(0);
   const kick = useRef(null);
-
-  const painter = useMemo(() => createPainter(resolution), [resolution]);
 
   const wrinkle = useLoader(THREE.TextureLoader, WRINKLE_URL);
   useMemo(() => {
@@ -369,46 +283,39 @@ function PaintableSphere({
     wrinkle.needsUpdate = true;
   }, [wrinkle]);
 
+  const painter = useMemo(() => createPainter(resolution, wrinkle), [resolution, wrinkle]);
+
   // Standard lit material, with the painted cube map layered over the base color
   const material = useMemo(() => {
     const m = new THREE.MeshStandardMaterial({ roughness: 0.6 });
     m.onBeforeCompile = (shader) => {
       shader.uniforms.paintMap = { value: painter.texture };
-      shader.uniforms.wrinkleMap = { value: wrinkle };
+      shader.uniforms.holoMap = { value: painter.holoTexture };
       shader.uniforms.uHits = hitUniform;
 
       shader.vertexShader = shader.vertexShader
-        .replace(
-          "#include <common>",
-          `#include <common>\n${wobbleDeclarations}`,
-        )
-        .replace(
-          "#include <beginnormal_vertex>",
-          `#include <beginnormal_vertex>\n${wobbleNormal}`,
-        )
+        .replace("#include <common>", `#include <common>\n${wobbleDeclarations}`)
+        .replace("#include <beginnormal_vertex>", `#include <beginnormal_vertex>\n${wobbleNormal}`)
         .replace(
           "#include <begin_vertex>",
           `#include <begin_vertex>
            transformed = position * (1.0 + h);
-           vPaintDir = position; // undeformed, so stickers stretch with the skin`,
+           vPaintDir = position; // undeformed, so stickers stretch with the skin`
         );
 
       shader.fragmentShader = shader.fragmentShader
         .replace("#include <common>", `#include <common>\n${holoDeclarations}`)
         .replace(
           "#include <map_fragment>",
-          `vec4 paint = textureCube(paintMap, vPaintDir);
-           diffuseColor.rgb = diffuseColor.rgb * (1.0 - paint.a) + paint.rgb;`,
+glossPaint
         )
-        .replace(
-          "#include <opaque_fragment>",
-          `${holoShine}\n#include <opaque_fragment>`,
-        );
+        .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>\n${glossRoughness}`)
+        .replace("#include <opaque_fragment>", `${holoShine}\n#include <opaque_fragment>`);
     };
     // Without this, Three.js can reuse the old compiled shader after a hot reload
-    m.customProgramCacheKey = () => wobbleNormal + holoDeclarations + holoShine;
+    m.customProgramCacheKey = () => wobbleNormal + holoDeclarations + holoShine + glossPaint + glossRoughness;
     return m;
-  }, [painter, hitUniform, wrinkle]);
+  }, [painter, hitUniform]);
 
   useLayoutEffect(() => {
     painter.clear(gl);
@@ -448,29 +355,20 @@ function PaintableSphere({
           center: new THREE.Vector3(...event.c),
           up: new THREE.Vector3(...event.u),
           size: event.size,
+          seed: event.seq,
         });
       }
     }
     items.slice(0, 20).forEach((e) => textures.get(e.sticker)); // load ahead
-    if (items.length && textures.get(items[0].sticker) !== undefined)
-      invalidate();
+    if (items.length && textures.get(items[0].sticker) !== undefined) invalidate();
   });
 
   // Lets the Save snapshot button read the paint. Returns null if not ready.
   useEffect(() => {
     captureRef.current = () => {
-      const ready =
-        queue.seq > 0 &&
-        !queue.snapshot &&
-        !queue.items.length &&
-        !queue.incomplete;
+      const ready = queue.seq > 0 && !queue.snapshot && !queue.items.length && !queue.incomplete;
       if (!ready) return null;
-      return {
-        epoch: queue.epoch,
-        seq: queue.seq,
-        resolution,
-        faces: painter.read(gl),
-      };
+      return { epoch: queue.epoch, seq: queue.seq, resolution, faces: painter.read(gl) };
     };
   }, [captureRef, queue, painter, gl, resolution]);
 
@@ -498,12 +396,9 @@ function PaintableSphere({
         // Shift and zoom the lens; OrbitControls' own state is never touched
         camera.zoom = 1 + KICK.zoom * k;
         camera.setViewOffset(
-          width,
-          height,
-          x * KICK.shift * k * width,
-          -y * KICK.shift * k * height,
-          width,
-          height,
+          width, height,
+          x * KICK.shift * k * width, -y * KICK.shift * k * height,
+          width, height
         );
         busy = true;
       } else {
@@ -525,7 +420,7 @@ function PaintableSphere({
     const toLocal = mesh.getWorldQuaternion(new THREE.Quaternion()).invert();
     const center = mesh.worldToLocal(event.point.clone()).normalize();
 
-    // Orient the sticker so it looks upright from the current viewpoint
+    // Start from "upright for the viewer", then spin it randomly below
     const toViewer = new THREE.Vector3(0, 0, 1)
       .applyQuaternion(camera.quaternion)
       .applyQuaternion(toLocal);
@@ -535,16 +430,13 @@ function PaintableSphere({
       .applyQuaternion(toLocal)
       .applyQuaternion(tilt)
       .normalize();
-    const rotation = (Math.random() * 2 - 1) * Math.PI;
-    up.applyAxisAngle(center, rotation);
-    const stickerSize = THREE.MathUtils.clamp(
-      size * (0.75 + Math.random() * 0.5),
-      0.1,
-      0.6,
-    );
+
+    // Every sticker gets its own random spin and size
+    up.applyAxisAngle(center, Math.random() * Math.PI * 2);
+    const randomSize = Math.min(0.6, Math.max(0.1, size * (0.6 + Math.random() * 0.8)));
 
     // The sticker is painted when the server sends it back to everyone
-    if (!send({ sticker, c: center.toArray(), u: up.toArray(), size: stickerSize })) return;
+    if (!send({ sticker, c: center.toArray(), u: up.toArray(), size: randomSize })) return;
     lastClick.current = performance.now();
 
     const now = performance.now() / 1000;
@@ -553,6 +445,7 @@ function PaintableSphere({
     hitUniform.value[slot].set(center.x, center.y, center.z, 0);
     hitTimes.current[slot] = now;
     kick.current = { start: now, x: event.pointer.x, y: event.pointer.y };
+    onPlaced?.(event.nativeEvent.clientX, event.nativeEvent.clientY);
 
     invalidate();
   };
@@ -598,9 +491,7 @@ function CursorLight() {
   // Direction is defined relative to the camera, so it follows you around
   useFrame(({ camera }) => {
     const { x, y } = pointer.current;
-    light.current.position
-      .set(x * 2, y * 2, 1)
-      .applyQuaternion(camera.quaternion);
+    light.current.position.set(x * 2, y * 2, 1).applyQuaternion(camera.quaternion);
   });
 
   return <directionalLight ref={light} intensity={2} />;
@@ -623,14 +514,7 @@ function StickerCursor({ cursorRef, src }) {
   return (
     <div
       ref={cursorRef}
-      style={{
-        position: "absolute",
-        left: 0,
-        top: 0,
-        display: "none",
-        pointerEvents: "none",
-        zIndex: 1,
-      }}
+      style={{ position: "absolute", left: 0, top: 0, display: "none", pointerEvents: "none", zIndex: 1 }}
     >
       <style>{cursorCss}</style>
       <img
@@ -669,25 +553,19 @@ function StickerCursor({ cursorRef, src }) {
 /* ------------------------------------------------------------------ */
 
 export default function StickerSphere({
-  color = "#000",
+  color = "#4f7cff",
   resolution = 1024, // pixels per cube face
   style,
 }) {
-  const {
-    queue,
-    uploads,
-    removed,
-    online,
-    onlineCount,
-    send,
-    reload,
-    addUpload,
-  } = useGlobe(resolution);
+  const { queue, added, removedIds, online, onlineCount, send, reload, addUpload } =
+    useGlobe(resolution);
   const textures = useMemo(() => createTextureCache(() => redraw()), []);
   const [selected, setSelected] = useState(BUILTINS[0]);
   const [size, setSize] = useState(0.35);
   const [notice, setNotice] = useState("");
-  const [uploading, setUploading] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [bursts, setBursts] = useState([]);
+  const rootRef = useRef(null);
   const cursorRef = useRef(null);
   const captureRef = useRef(null);
   // The button appears at yoursite/?admin. The server still demands the token.
@@ -696,10 +574,7 @@ export default function StickerSphere({
 
   const handleSnapshot = async () => {
     const capture = captureRef.current?.();
-    if (!capture)
-      return setNotice(
-        "Not ready. Wait for loading to finish, or reload the page.",
-      );
+    if (!capture) return setNotice("Not ready. Wait for loading to finish, or reload the page.");
     setNotice("Saving snapshot...");
     try {
       await saveSnapshot(capture, token);
@@ -713,26 +588,21 @@ export default function StickerSphere({
 
   // Fall back if the selected sticker was taken down
   useEffect(() => {
-    if (removed) setSelected((id) => (id === removed ? BUILTINS[0] : id));
-  }, [removed]);
+    setSelected((id) => (removedIds.includes(id) ? BUILTINS[0] : id));
+  }, [removedIds]);
 
-  const handleUpload = async (event) => {
-    const file = event.target.files?.[0];
-    event.target.value = ""; // allow picking the same file again
-    if (!file) return;
+  // Four sparkles around the click. Each set removes itself after one run.
+  const handlePlaced = (clientX, clientY) => {
+    const rect = rootRef.current.getBoundingClientRect();
+    const burst = makeSparkles(clientX - rect.left, clientY - rect.top);
+    setBursts((list) => [...list, burst]);
+    setTimeout(() => setBursts((list) => list.filter((b) => b.id !== burst.id)), SPARKLE_MS + 80);
+  };
 
-    setUploading(true);
-    setNotice("Uploading...");
-    try {
-      const id = await uploadSticker(file);
-      addUpload(id);
-      setSelected(id);
-      setNotice("Your sticker is live. Click the sphere to place it.");
-    } catch (error) {
-      setNotice(error.message);
-    } finally {
-      setUploading(false);
-    }
+  const handleUploaded = ({ id, item }) => {
+    addUpload(item ?? { id, created: Date.now() });
+    setSelected(id);
+    setNotice("Your sticker is live. Click the sphere to place it.");
   };
 
   // Move the overlay directly through the DOM: no React re-render per mouse move
@@ -747,31 +617,16 @@ export default function StickerSphere({
     el.style.transform = `translate(${e.clientX - r.left}px, ${e.clientY - r.top}px)`;
   };
 
-  const buttonStyle = (active) => ({
-    minWidth: 40,
-    height: 40,
-    padding: "0 6px",
-    cursor: "pointer",
-    borderRadius: 8,
-    border: active ? "2px solid #fff" : "2px solid transparent",
-    background: active ? "#3a3f55" : "#23273a",
+  const pill = {
+    padding: "8px 12px",
+    borderRadius: 999,
+    background: "#23273a",
     color: "#fff",
-  });
-
-  // Keep my selection visible even after newer uploads push it off the list
-  const choices = [...new Set([...BUILTINS, selected, ...(uploads ?? [])])];
+    font: "14px system-ui, sans-serif",
+  };
 
   return (
-    <div
-      style={{
-        position: "relative",
-        width: "100%",
-        height: "100dvh",
-        overflow: "hidden",
-        background: "#11131c",
-        ...style,
-      }}
-    >
+    <div ref={rootRef} style={{ position: "relative", width: "100%", height: "100dvh", overflow: "hidden", background: "#11131c", ...style }}>
       <div
         style={{ position: "absolute", inset: 0, cursor: "none" }}
         onPointerMove={moveCursor}
@@ -783,9 +638,7 @@ export default function StickerSphere({
           dpr={[1, 2]}
           camera={{ position: [0, 0, 3], fov: 50 }}
           // A browser graphics reset erases the paint, so fetch it again
-          onCreated={({ gl }) =>
-            gl.domElement.addEventListener("webglcontextrestored", reload)
-          }
+          onCreated={({ gl }) => gl.domElement.addEventListener("webglcontextrestored", reload)}
         >
           <ambientLight intensity={1.1} />
           <CursorLight />
@@ -799,160 +652,59 @@ export default function StickerSphere({
             size={size}
             color={color}
             resolution={resolution}
+            onPlaced={handlePlaced}
           />
-          <OrbitControls
-            makeDefault
-            enablePan={false}
-            minDistance={1.5}
-            maxDistance={6}
-          />
+          <OrbitControls makeDefault enablePan={false} minDistance={1.5} maxDistance={6} />
         </Canvas>
         <StickerCursor cursorRef={cursorRef} src={stickerUrl(selected)} />
       </div>
 
+      {bursts.map((burst) => (
+        <Sparkles key={burst.id} burst={burst} />
+      ))}
+
       {/* people online, top left */}
-      <div
-        style={{
-          position: "absolute",
-          top: 16,
-          left: 16,
-          zIndex: 2,
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          padding: "8px 12px",
-          borderRadius: 999,
-          background: "#23273a",
-          color: "#fff",
-          font: "14px system-ui, sans-serif",
-          fontVariantNumeric: "tabular-nums",
-        }}
-      >
-        <span
-          style={{
-            width: 8,
-            height: 8,
-            borderRadius: "50%",
-            background: online ? "#3ddc84" : "#888",
-          }}
-        />
-        {online && onlineCount !== null
-          ? `${onlineCount} online`
-          : "Connecting..."}
+      <div style={{ ...pill, position: "absolute", top: 16, left: 16, zIndex: 2, display: "flex", alignItems: "center", gap: 8, fontVariantNumeric: "tabular-nums" }}>
+        <span style={{ width: 8, height: 8, borderRadius: "50%", background: online ? "#3ddc84" : "#888" }} />
+        {online && onlineCount !== null ? `${onlineCount} online` : "Connecting..."}
       </div>
 
+      {/* size and messages, floating just above the tray */}
       <div
         style={{
-          position: "absolute",
-          left: "50%",
-          bottom: 16,
-          transform: "translateX(-50%)",
-          zIndex: 2,
-          width: "max-content",
-          maxWidth: "calc(100% - 32px)",
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          gap: 8,
-          color: "#fff",
-          font: "14px system-ui, sans-serif",
+          position: "absolute", left: 0, right: 0, bottom: 144, zIndex: 2, display: "flex", flexDirection: "column",
+          alignItems: "center", gap: 8, pointerEvents: "none", color: "#fff", font: "14px system-ui, sans-serif",
         }}
       >
-        <div role="status">{notice}</div>
-
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            justifyContent: "center",
-            gap: 8,
-            maxHeight: 96,
-            overflowY: "auto",
-          }}
-        >
-          {choices.map((id) => (
-            <button
-              key={id}
-              type="button"
-              aria-label={
-                BUILTINS.includes(id)
-                  ? `Starter sticker ${BUILTINS.indexOf(id) + 1}`
-                  : "Uploaded sticker"
-              }
-              aria-pressed={selected === id}
-              style={buttonStyle(selected === id)}
-              onClick={() => setSelected(id)}
-            >
-              <img
-                src={stickerUrl(id)}
-                alt=""
-                style={{
-                  width: 28,
-                  height: 28,
-                  objectFit: "contain",
-                  display: "block",
-                }}
-              />
-            </button>
-          ))}
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <label
-            style={{
-              ...buttonStyle(false),
-              display: "flex",
-              alignItems: "center",
-              padding: "0 12px",
-              opacity: uploading ? 0.5 : 1,
-            }}
-          >
-            Upload
-            <input
-              type="file"
-              accept="image/*"
-              onChange={handleUpload}
-              disabled={uploading}
-              hidden
-            />
-          </label>
-
-          <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            Size
-            <input
-              type="range"
-              min="0.1"
-              max="0.6"
-              step="0.05"
-              value={size}
-              onChange={(e) => setSize(Number(e.target.value))}
-            />
-          </label>
-        </div>
-
+        {notice && <div role="status" style={{ ...pill, pointerEvents: "auto" }}>{notice}</div>}
+        <label style={{ ...pill, display: "flex", alignItems: "center", gap: 8, pointerEvents: "auto" }}>
+          Average size
+          <input type="range" min="0.1" max="0.5" step="0.05" value={size} onChange={(e) => setSize(Number(e.target.value))} />
+        </label>
         {isAdminView && (
-          <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8, pointerEvents: "auto" }}>
             <input
               type="password"
               placeholder="Admin token"
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              style={{
-                padding: "0 10px",
-                borderRadius: 8,
-                border: "1px solid #555a70",
-              }}
+              style={{ padding: "0 10px", borderRadius: 8, border: "1px solid #555a70" }}
             />
-            <button
-              type="button"
-              style={{ ...buttonStyle(false), padding: "0 12px" }}
-              onClick={handleSnapshot}
-            >
+            <button type="button" style={{ ...pill, border: "none", cursor: "pointer" }} onClick={handleSnapshot}>
               Save snapshot
             </button>
           </div>
         )}
       </div>
+
+      <StickerTray
+        selected={selected}
+        onSelect={setSelected}
+        added={added}
+        removedIds={removedIds}
+        onAdd={() => setUploadOpen(true)}
+      />
+      <UploadDialog open={uploadOpen} onClose={() => setUploadOpen(false)} onUploaded={handleUploaded} />
     </div>
   );
 }
